@@ -12,12 +12,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MessageBoxW, PostMessageW, SetForegroundWindow, SetProcessDPIAware, ShowWindow,
-    MB_ICONERROR, MB_OK, SW_RESTORE, WM_APP,
+    MB_ICONERROR, MB_OK, SW_RESTORE, SW_SHOWNORMAL, WM_APP,
 };
 
 pub const OVERLAY_CLASS_NAME: &str = "NetSpeedMonitorOverlayClass";
@@ -437,4 +439,132 @@ pub fn find_windows_font_file(font_family: &str) -> Option<PathBuf> {
     }
 
     fallback_match
+}
+
+/// Open a URL (`https://`), email link (`mailto:`), or local folder path with the default
+/// Windows handler via `ShellExecuteW` without flashing a console window.
+pub fn open_external_target(target: &str) -> Result<(), String> {
+    let target_w = to_wide(target);
+    let res = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(target_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to open \"{target}\" (ShellExecute code {})",
+            res.0 as isize
+        ))
+    }
+}
+
+fn reg_read_sz(hkey: HKEY, name: &str) -> Option<String> {
+    let name_w = to_wide(name);
+    let mut buf = [0u8; 512];
+    let mut len = buf.len() as u32;
+    let mut val_type = REG_VALUE_TYPE::default();
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_ok()
+    };
+    if !ok || val_type != REG_SZ || len < 2 {
+        return None;
+    }
+    let slice =
+        unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u16, (len as usize) / 2) };
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn reg_read_dword(hkey: HKEY, name: &str) -> Option<u32> {
+    let name_w = to_wide(name);
+    let mut val = 0u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    let mut val_type = REG_VALUE_TYPE::default();
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some((&mut val as *mut u32) as *mut u8),
+            Some(&mut len),
+        )
+        .is_ok()
+    };
+    if ok && val_type == REG_DWORD && len == 4 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Query the human-readable Windows version string from the Registry, normalizing
+/// Windows 11's compatibility `ProductName` when build number `>= 22000`.
+pub fn get_windows_version_string() -> String {
+    let subkey = to_wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+    };
+    if !opened {
+        return "Windows".to_string();
+    }
+
+    let mut product = reg_read_sz(hkey, "ProductName").unwrap_or_else(|| "Windows".to_string());
+    let display_ver = reg_read_sz(hkey, "DisplayVersion")
+        .or_else(|| reg_read_sz(hkey, "ReleaseId"));
+    let build = reg_read_sz(hkey, "CurrentBuildNumber");
+    let ubr = reg_read_dword(hkey, "UBR");
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+
+    if let Some(build_str) = &build {
+        if let Ok(build_num) = build_str.parse::<u32>() {
+            if build_num >= 22_000 && product.starts_with("Windows 10") {
+                product = product.replacen("Windows 10", "Windows 11", 1);
+            }
+        }
+    }
+
+    let mut out = product;
+    if let Some(dv) = display_ver {
+        out.push(' ');
+        out.push_str(&dv);
+    }
+    if let Some(b) = build {
+        match ubr {
+            Some(u) => out.push_str(&format!(" (Build {b}.{u})")),
+            None => out.push_str(&format!(" (Build {b})")),
+        }
+    }
+    out
 }

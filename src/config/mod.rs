@@ -432,12 +432,17 @@ impl Default for OverlayConfig {
     }
 }
 
+pub const HISTORY_CHART_MIN_HEIGHT: f32 = 120.0;
+pub const HISTORY_CHART_MAX_HEIGHT: f32 = 650.0;
+pub const HISTORY_CHART_DEFAULT_HEIGHT: f32 = 200.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     pub start_with_windows: bool,
     pub flush_interval_secs: u64,
     pub ui_font_family: String,
+    pub history_chart_height: f32,
 }
 
 impl Default for GeneralConfig {
@@ -446,6 +451,7 @@ impl Default for GeneralConfig {
             start_with_windows: false,
             flush_interval_secs: 10,
             ui_font_family: "Segoe UI".to_string(),
+            history_chart_height: HISTORY_CHART_DEFAULT_HEIGHT,
         }
     }
 }
@@ -482,7 +488,11 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(cfg) = toml::from_str::<AppConfig>(&text) {
+            if let Ok(mut cfg) = toml::from_str::<AppConfig>(&text) {
+                cfg.general.history_chart_height = cfg
+                    .general
+                    .history_chart_height
+                    .clamp(HISTORY_CHART_MIN_HEIGHT, HISTORY_CHART_MAX_HEIGHT);
                 return cfg;
             }
         }
@@ -651,5 +661,23 @@ mod tests {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(1024), "1.0 KB");
         assert_eq!(format_bytes(1024 * 1024 * 5), "5.00 MB");
+    }
+
+    #[test]
+    fn test_history_chart_height_toml_roundtrip_and_default() {
+        // Older config without history_chart_height falls back to default
+        let old_toml = "[general]\nui_font_family = \"Segoe UI\"\n";
+        let parsed_old: AppConfig = toml::from_str(old_toml).expect("parse old config");
+        assert_eq!(
+            parsed_old.general.history_chart_height,
+            HISTORY_CHART_DEFAULT_HEIGHT
+        );
+
+        // Round-trip a custom height
+        let mut cfg = AppConfig::default();
+        cfg.general.history_chart_height = 342.5;
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+        let parsed: AppConfig = toml::from_str(&serialized).expect("deserialize config");
+        assert_eq!(parsed.general.history_chart_height, 342.5);
     }
 }

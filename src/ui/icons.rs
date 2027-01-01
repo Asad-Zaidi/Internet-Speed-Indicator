@@ -479,3 +479,25 @@ pub fn draw_system_icon(ui: &mut Ui, size: f32, color: Color32) {
         );
     }
 }
+
+/// Circled info (`i`) icon for the About tab.
+pub fn draw_info_icon(ui: &mut Ui, size: f32, color: Color32) {
+    let (rect, p) = alloc_icon(ui, size);
+    let c = rect.center();
+    let r = size * 0.41;
+    let stroke = Stroke::new((size * 0.11).max(1.2), color);
+
+    p.circle_stroke(c, r, stroke);
+    p.circle_filled(
+        Pos2::new(c.x, c.y - r * 0.42),
+        (size * 0.08).max(1.1),
+        color,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x, c.y - r * 0.08),
+            Pos2::new(c.x, c.y + r * 0.48),
+        ],
+        Stroke::new((size * 0.12).max(1.3), color),
+    );
+}

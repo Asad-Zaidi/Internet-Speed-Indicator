@@ -1,6 +1,16 @@
 use crate::network::adapter::{query_adapters, AdapterInfo};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Instant;
+
+fn debug_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NETSPEED_DEBUG_COUNTERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct AdapterCounters {
@@ -24,8 +34,8 @@ pub struct NetworkSnapshot {
     pub download_bps: f64,
     /// Per-adapter live throughput `(upload_bps, download_bps)` keyed by adapter LUID hex ID.
     pub adapter_speeds: HashMap<String, (f64, f64)>,
-    /// Raw byte deltas for each active adapter during this sample interval
-    /// (used for accurate persistent SQLite tracking without double-counting).
+    /// Raw byte deltas for each monitored adapter during this sample interval
+    /// (filtered by the aggregation policy to avoid double-counting virtual/bridge adapters).
     pub adapter_deltas: Vec<AdapterDelta>,
     /// Current list of detected adapters.
     pub adapters: Vec<AdapterInfo>,
@@ -46,7 +56,7 @@ impl NetworkMonitor {
             prev_counters: HashMap::new(),
             last_sample: None,
         };
-        // Seed initial baseline counters so the very first tick has accurate deltas
+        // Seed initial baseline counters so the very first tick never produces a spike.
         let adapters = query_adapters();
         for a in &adapters {
             monitor.prev_counters.insert(
@@ -63,7 +73,7 @@ impl NetworkMonitor {
 
     /// Sample all network interfaces, compute accurate per-adapter byte deltas
     /// (handling counter resets, disconnects, and adapter hot-plug), and return
-    /// throughput for the selected adapter (or all connected physical adapters).
+    /// throughput for the selected adapter (or physical hardware adapters in Auto mode).
     pub fn sample(&mut self, selected_adapter: Option<&str>) -> NetworkSnapshot {
         let now = Instant::now();
         let elapsed_secs = self
@@ -74,107 +84,153 @@ impl NetworkMonitor {
         self.last_sample = Some(now);
 
         let adapters = query_adapters();
-        let mut adapter_deltas = Vec::new();
-        let mut adapter_speeds: HashMap<String, (f64, f64)> = HashMap::with_capacity(adapters.len());
-        let mut total_up_bytes: u64 = 0;
-        let mut total_down_bytes: u64 = 0;
-        let mut is_connected = false;
-        let mut active_names: Vec<String> = Vec::new();
+        compute_sample_from_adapters(&mut self.prev_counters, &adapters, selected_adapter, elapsed_secs)
+    }
+}
 
-        // Track which adapter IDs are still present so removed adapters don't leak memory
-        let mut seen_ids = Vec::with_capacity(adapters.len());
+/// Pure accounting core: computes independent `InOctets` (download/received) and
+/// `OutOctets` (upload/transmitted) deltas per adapter keyed by stable interface LUID.
+///
+/// Aggregation policy:
+/// - If `selected_adapter` is `Some(id)` (non-empty): only that adapter is counted.
+/// - If `selected_adapter` is `None` (Auto): only physical hardware adapters (`is_hardware`)
+///   are counted when any physical hardware adapter exists/is connected, preventing virtual
+///   switches, Wi-Fi Direct hotspots, WSL/Hyper-V bridges, or VPN tunnels from duplicating
+///   traffic or mirroring downloaded bytes as outgoing `OutOctets`.
+///   Falls back to connected adapters only if zero hardware adapters are present.
+pub fn compute_sample_from_adapters(
+    prev_counters: &mut HashMap<String, AdapterCounters>,
+    adapters: &[AdapterInfo],
+    selected_adapter: Option<&str>,
+    elapsed_secs: f64,
+) -> NetworkSnapshot {
+    let dt = elapsed_secs.max(0.05);
+    let sel_filter = selected_adapter.filter(|s| !s.is_empty());
+    let has_hardware = adapters.iter().any(|a| a.is_hardware);
+    let any_hw_connected = adapters.iter().any(|a| a.is_hardware && a.is_connected);
+    let debug_log = debug_counters_enabled();
 
-        for adapter in &adapters {
-            seen_ids.push(adapter.id.clone());
+    let mut adapter_deltas = Vec::new();
+    let mut adapter_speeds: HashMap<String, (f64, f64)> = HashMap::with_capacity(adapters.len());
+    let mut total_up_bytes: u64 = 0;
+    let mut total_down_bytes: u64 = 0;
+    let mut is_connected = false;
+    let mut active_names: Vec<String> = Vec::new();
+    let mut seen_ids = Vec::with_capacity(adapters.len());
 
-            let (delta_up, delta_down) = match self.prev_counters.get(&adapter.id) {
-                Some(prev) => {
-                    // Guard against counter resets (e.g., adapter disable/enable or sleep/resume)
-                    let d_in = if adapter.in_octets >= prev.in_octets {
-                        adapter.in_octets - prev.in_octets
-                    } else {
-                        0
-                    };
-                    let d_out = if adapter.out_octets >= prev.out_octets {
-                        adapter.out_octets - prev.out_octets
-                    } else {
-                        0
-                    };
-                    (d_out, d_in)
+    for adapter in adapters {
+        seen_ids.push(adapter.id.clone());
+
+        // Independent received (InOctets -> download) and transmitted (OutOctets -> upload) deltas.
+        let (download_delta, upload_delta) = match prev_counters.get(&adapter.id) {
+            Some(prev) => {
+                // Rebaseline safely (0 delta) if OS counter decreased after reset/sleep/re-enable.
+                let d_in = if adapter.in_octets >= prev.in_octets {
+                    adapter.in_octets.saturating_sub(prev.in_octets)
+                } else {
+                    0
+                };
+                let d_out = if adapter.out_octets >= prev.out_octets {
+                    adapter.out_octets.saturating_sub(prev.out_octets)
+                } else {
+                    0
+                };
+                (d_in, d_out)
+            }
+            None => {
+                // Newly appeared interface: establish baseline without a fake spike.
+                (0, 0)
+            }
+        };
+
+        prev_counters.insert(
+            adapter.id.clone(),
+            AdapterCounters {
+                in_octets: adapter.in_octets,
+                out_octets: adapter.out_octets,
+            },
+        );
+
+        let dl_bps = download_delta as f64 / dt;
+        let ul_bps = upload_delta as f64 / dt;
+        adapter_speeds.insert(adapter.id.clone(), (ul_bps, dl_bps));
+
+        let matches_selection = match sel_filter {
+            Some(sel) => adapter.id == sel,
+            None => {
+                if any_hw_connected || has_hardware {
+                    adapter.is_hardware
+                } else {
+                    adapter.is_connected
                 }
-                None => {
-                    // Newly appeared interface: establish baseline without a fake spike
-                    (0, 0)
-                }
-            };
+            }
+        };
 
-            self.prev_counters.insert(
-                adapter.id.clone(),
-                AdapterCounters {
-                    in_octets: adapter.in_octets,
-                    out_octets: adapter.out_octets,
-                },
+        if debug_log && (matches_selection || download_delta > 0 || upload_delta > 0) {
+            let dl_mbps = (download_delta as f64 * 8.0) / dt / 1_000_000.0;
+            let ul_mbps = (upload_delta as f64 * 8.0) / dt / 1_000_000.0;
+            eprintln!(
+                "[counter-diag] adapter={} id={} hw={} included={} in={} out={} d_in={} d_out={} dl={:.3}Mbps ul={:.3}Mbps dt={:.3}s",
+                adapter.alias,
+                adapter.id,
+                adapter.is_hardware,
+                matches_selection,
+                adapter.in_octets,
+                adapter.out_octets,
+                download_delta,
+                upload_delta,
+                dl_mbps,
+                ul_mbps,
+                dt
             );
+        }
 
-            adapter_speeds.insert(
-                adapter.id.clone(),
-                (
-                    delta_up as f64 / elapsed_secs,
-                    delta_down as f64 / elapsed_secs,
-                ),
-            );
+        if matches_selection {
+            if adapter.is_connected {
+                is_connected = true;
+                active_names.push(adapter.alias.clone());
+            }
+            total_down_bytes = total_down_bytes.saturating_add(download_delta);
+            total_up_bytes = total_up_bytes.saturating_add(upload_delta);
 
-            if delta_up > 0 || delta_down > 0 {
+            if upload_delta > 0 || download_delta > 0 {
                 adapter_deltas.push(AdapterDelta {
                     adapter_id: adapter.id.clone(),
                     adapter_name: adapter.alias.clone(),
-                    upload_bytes: delta_up,
-                    download_bytes: delta_down,
+                    upload_bytes: upload_delta,
+                    download_bytes: download_delta,
                 });
             }
-
-            let matches_selection = match selected_adapter {
-                Some(sel) if !sel.is_empty() => adapter.id == sel,
-                _ => adapter.is_hardware || adapter.is_connected,
-            };
-
-            if matches_selection {
-                if adapter.is_connected {
-                    is_connected = true;
-                    active_names.push(adapter.alias.clone());
-                }
-                total_up_bytes = total_up_bytes.saturating_add(delta_up);
-                total_down_bytes = total_down_bytes.saturating_add(delta_down);
-            }
         }
+    }
 
-        self.prev_counters.retain(|id, _| seen_ids.contains(id));
+    prev_counters.retain(|id, _| seen_ids.contains(id));
 
-        let active_adapter_name = if let Some(sel) = selected_adapter.filter(|s| !s.is_empty()) {
-            adapters
-                .iter()
-                .find(|a| a.id == sel)
-                .map(|a| a.alias.clone())
-                .unwrap_or_else(|| "Disconnected".to_string())
-        } else if active_names.is_empty() {
-            "Disconnected".to_string()
-        } else {
-            active_names.join(", ")
-        };
+    let active_adapter_name = if let Some(sel) = sel_filter {
+        adapters
+            .iter()
+            .find(|a| a.id == sel)
+            .map(|a| a.alias.clone())
+            .unwrap_or_else(|| "Disconnected".to_string())
+    } else if active_names.is_empty() {
+        "Disconnected".to_string()
+    } else {
+        active_names.join(", ")
+    };
 
-        NetworkSnapshot {
-            upload_bps: total_up_bytes as f64 / elapsed_secs,
-            download_bps: total_down_bytes as f64 / elapsed_secs,
-            adapter_speeds,
-            adapter_deltas,
-            adapters,
-            is_connected,
-            active_adapter_name,
-        }
+    NetworkSnapshot {
+        upload_bps: total_up_bytes as f64 / dt,
+        download_bps: total_down_bytes as f64 / dt,
+        adapter_speeds,
+        adapter_deltas,
+        adapters: adapters.to_vec(),
+        is_connected,
+        active_adapter_name,
     }
 }
 
 /// Pure helper for unit testing delta calculations with counter resets.
+#[allow(dead_code)]
 pub fn safe_counter_delta(prev: u64, current: u64) -> u64 {
     current.checked_sub(prev).unwrap_or(0)
 }
@@ -182,11 +238,187 @@ pub fn safe_counter_delta(prev: u64, current: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::adapter::{AdapterKind, NetworkIpDetails};
+
+    fn make_adapter(
+        id: &str,
+        alias: &str,
+        kind: AdapterKind,
+        is_hardware: bool,
+        is_connected: bool,
+        in_octets: u64,
+        out_octets: u64,
+    ) -> AdapterInfo {
+        AdapterInfo {
+            id: id.to_string(),
+            alias: alias.to_string(),
+            description: alias.to_string(),
+            kind,
+            is_connected,
+            is_hardware,
+            link_speed_bps: 100_000_000,
+            rx_link_speed_bps: 100_000_000,
+            tx_link_speed_bps: 100_000_000,
+            in_octets,
+            out_octets,
+            wifi: None,
+            ip_details: NetworkIpDetails::default(),
+        }
+    }
 
     #[test]
     fn test_safe_counter_delta() {
         assert_eq!(safe_counter_delta(1000, 2500), 1500);
         assert_eq!(safe_counter_delta(5000, 100), 0); // Counter reset
         assert_eq!(safe_counter_delta(0, 0), 0);
+    }
+
+    #[test]
+    fn test_scenario_a_download_only() {
+        let mut prev = HashMap::new();
+        let a0 = vec![make_adapter("wifi0", "Wi-Fi", AdapterKind::WiFi, true, true, 1_000, 500)];
+        let _ = compute_sample_from_adapters(&mut prev, &a0, None, 1.0);
+
+        let dl = 10 * 1024 * 1024;
+        let ack_ul = 200 * 1024;
+        let a1 = vec![make_adapter(
+            "wifi0",
+            "Wi-Fi",
+            AdapterKind::WiFi,
+            true,
+            true,
+            1_000 + dl,
+            500 + ack_ul,
+        )];
+        let snap = compute_sample_from_adapters(&mut prev, &a1, None, 1.0);
+
+        assert_eq!(snap.adapter_deltas.len(), 1);
+        assert_eq!(snap.adapter_deltas[0].download_bytes, dl);
+        assert_eq!(snap.adapter_deltas[0].upload_bytes, ack_ul);
+        assert!((snap.download_bps - dl as f64).abs() < 1e-6);
+        assert!((snap.upload_bps - ack_ul as f64).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_scenario_b_upload_only() {
+        let mut prev = HashMap::new();
+        let a0 = vec![make_adapter("wifi0", "Wi-Fi", AdapterKind::WiFi, true, true, 2_000, 3_000)];
+        let _ = compute_sample_from_adapters(&mut prev, &a0, None, 1.0);
+
+        let ack_dl = 150 * 1024;
+        let ul = 8 * 1024 * 1024;
+        let a1 = vec![make_adapter(
+            "wifi0",
+            "Wi-Fi",
+            AdapterKind::WiFi,
+            true,
+            true,
+            2_000 + ack_dl,
+            3_000 + ul,
+        )];
+        let snap = compute_sample_from_adapters(&mut prev, &a1, None, 1.0);
+
+        assert_eq!(snap.adapter_deltas[0].download_bytes, ack_dl);
+        assert_eq!(snap.adapter_deltas[0].upload_bytes, ul);
+        assert!((snap.download_bps - ack_dl as f64).abs() < 1e-6);
+        assert!((snap.upload_bps - ul as f64).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_scenario_c_idle_connection() {
+        let mut prev = HashMap::new();
+        let a0 = vec![make_adapter("wifi0", "Wi-Fi", AdapterKind::WiFi, true, true, 9_000, 4_000)];
+        let _ = compute_sample_from_adapters(&mut prev, &a0, None, 1.0);
+        let snap = compute_sample_from_adapters(&mut prev, &a0, None, 1.0);
+
+        assert!(snap.adapter_deltas.is_empty());
+        assert_eq!(snap.download_bps, 0.0);
+        assert_eq!(snap.upload_bps, 0.0);
+    }
+
+    #[test]
+    fn test_scenario_d_simultaneous_transfer_actual_elapsed() {
+        let mut prev = HashMap::new();
+        let a0 = vec![make_adapter("eth0", "Ethernet", AdapterKind::Ethernet, true, true, 0, 0)];
+        let _ = compute_sample_from_adapters(&mut prev, &a0, None, 1.0);
+
+        let dl = 2_500_000u64;
+        let ul = 625_000u64;
+        let elapsed = 0.5;
+        let a1 = vec![make_adapter("eth0", "Ethernet", AdapterKind::Ethernet, true, true, dl, ul)];
+        let snap = compute_sample_from_adapters(&mut prev, &a1, None, elapsed);
+
+        let dl_mbps = (snap.download_bps * 8.0) / 1_000_000.0;
+        let ul_mbps = (snap.upload_bps * 8.0) / 1_000_000.0;
+        assert!((dl_mbps - 40.0).abs() < 1e-6);
+        assert!((ul_mbps - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_scenario_e_virtual_adapter_excluded_and_switching() {
+        let mut prev = HashMap::new();
+        let initial = vec![
+            make_adapter("wifi0", "Wi-Fi", AdapterKind::WiFi, true, true, 1000, 100),
+            // Virtual bridge / hotspot forwarding Wi-Fi downloads out its OutOctets
+            make_adapter("veth0", "vEthernet (WSL)", AdapterKind::Ethernet, false, true, 50, 1000),
+            make_adapter("eth0", "Ethernet", AdapterKind::Ethernet, true, false, 0, 0),
+        ];
+        let _ = compute_sample_from_adapters(&mut prev, &initial, None, 1.0);
+
+        let next = vec![
+            make_adapter("wifi0", "Wi-Fi", AdapterKind::WiFi, true, true, 1000 + 5_000_000, 100 + 100_000),
+            make_adapter("veth0", "vEthernet (WSL)", AdapterKind::Ethernet, false, true, 50, 1000 + 5_000_000),
+            make_adapter("eth0", "Ethernet", AdapterKind::Ethernet, true, false, 0, 0),
+        ];
+        let snap = compute_sample_from_adapters(&mut prev, &next, None, 1.0);
+
+        // Only physical Wi-Fi counted in Auto mode; virtual OutOctets NOT added to Upload!
+        assert_eq!(snap.adapter_deltas.len(), 1);
+        assert_eq!(snap.adapter_deltas[0].adapter_id, "wifi0");
+        assert_eq!(snap.adapter_deltas[0].download_bytes, 5_000_000);
+        assert_eq!(snap.adapter_deltas[0].upload_bytes, 100_000);
+
+        // Switch to Ethernet cleanly without duplicating Wi-Fi traffic
+        let switched = vec![
+            make_adapter("wifi0", "Wi-Fi", AdapterKind::WiFi, true, false, 1000 + 5_000_000, 100 + 100_000),
+            make_adapter("veth0", "vEthernet (WSL)", AdapterKind::Ethernet, false, true, 50, 1000 + 5_000_000),
+            make_adapter("eth0", "Ethernet", AdapterKind::Ethernet, true, true, 2_000_000, 500_000),
+        ];
+        let snap2 = compute_sample_from_adapters(&mut prev, &switched, None, 1.0);
+        assert_eq!(snap2.adapter_deltas.len(), 1);
+        assert_eq!(snap2.adapter_deltas[0].adapter_id, "eth0");
+        assert_eq!(snap2.adapter_deltas[0].download_bytes, 2_000_000);
+        assert_eq!(snap2.adapter_deltas[0].upload_bytes, 500_000);
+
+        // Explicitly selecting the virtual adapter still measures it accurately
+        let explicit_v = vec![
+            make_adapter("veth0", "vEthernet (WSL)", AdapterKind::Ethernet, false, true, 50 + 4096, 1000 + 5_000_000 + 8192),
+        ];
+        let snap3 = compute_sample_from_adapters(&mut prev, &explicit_v, Some("veth0"), 1.0);
+        assert_eq!(snap3.adapter_deltas.len(), 1);
+        assert_eq!(snap3.adapter_deltas[0].download_bytes, 4096);
+        assert_eq!(snap3.adapter_deltas[0].upload_bytes, 8192);
+    }
+
+    #[test]
+    fn test_scenario_f_restart_and_counter_reset() {
+        let mut prev = HashMap::new();
+        // First sample after restart/re-appearance must produce zero delta
+        let a0 = vec![make_adapter("wifi0", "Wi-Fi", AdapterKind::WiFi, true, true, 900_000_000, 50_000_000)];
+        let s0 = compute_sample_from_adapters(&mut prev, &a0, None, 1.0);
+        assert!(s0.adapter_deltas.is_empty());
+
+        // Counter reset (OS dropped counters lower than previous) must rebaseline to 0 delta
+        let a_reset = vec![make_adapter("wifi0", "Wi-Fi", AdapterKind::WiFi, true, true, 1000, 500)];
+        let s_reset = compute_sample_from_adapters(&mut prev, &a_reset, None, 1.0);
+        assert!(s_reset.adapter_deltas.is_empty());
+        assert_eq!(s_reset.download_bps, 0.0);
+        assert_eq!(s_reset.upload_bps, 0.0);
+
+        // Next sample measures accurately from the new baseline
+        let a_next = vec![make_adapter("wifi0", "Wi-Fi", AdapterKind::WiFi, true, true, 1000 + 2048, 500 + 512)];
+        let s_next = compute_sample_from_adapters(&mut prev, &a_next, None, 1.0);
+        assert_eq!(s_next.adapter_deltas[0].download_bytes, 2048);
+        assert_eq!(s_next.adapter_deltas[0].upload_bytes, 512);
     }
 }

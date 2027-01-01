@@ -1,8 +1,15 @@
-use crate::config::{format_bytes, format_speed};
+use crate::config::{
+    format_bytes, format_speed, AppConfig, HISTORY_CHART_MAX_HEIGHT, HISTORY_CHART_MIN_HEIGHT,
+};
 use crate::network::wifi::query_wifi_password;
+use crate::system::notify_overlay_reload;
 use crate::ui::{icons, ActiveTab, HistoryChartMode, UiApp};
-use egui::{Color32, RichText, Rounding, Sense, Stroke, Ui};
-use egui_plot::{Bar, BarChart, Legend, Line, Plot, PlotPoints};
+use chrono::{Local, NaiveDate};
+use egui::{Color32, CursorIcon, FontId, Pos2, Rangef, Rect, RichText, Rounding, Sense, Stroke, Ui, Vec2};
+use egui_plot::{AxisHints, Bar, BarChart, GridInput, GridMark, Legend, Line, Plot, PlotBounds, PlotPoints};
+
+const DOWNLOAD_BAR_COLOR: Color32 = Color32::from_rgb(53, 216, 121); // #35D879
+const UPLOAD_BAR_COLOR: Color32 = Color32::from_rgb(54, 169, 232);   // #36A9E8
 
 fn card_frame() -> egui::Frame {
     egui::Frame::none()
@@ -10,6 +17,18 @@ fn card_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 72)))
         .rounding(Rounding::same(8.0))
         .inner_margin(egui::Margin::same(10.0))
+}
+
+fn card_frame_for_ui(ui: &Ui) -> egui::Frame {
+    if ui.visuals().dark_mode {
+        card_frame()
+    } else {
+        egui::Frame::none()
+            .fill(Color32::from_rgb(246, 248, 252))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225)))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(egui::Margin::same(10.0))
+    }
 }
 
 pub fn render_dashboard(app: &mut UiApp, ui: &mut Ui) {
@@ -323,21 +342,24 @@ pub fn render_dashboard(app: &mut UiApp, ui: &mut Ui) {
             ui.label(RichText::new("Today's Hourly Usage (MB)").strong());
             let mut down_bars = Vec::with_capacity(24);
             let mut up_bars = Vec::with_capacity(24);
+            let mut max_mb: f64 = 0.0;
             for h in &app.hourly_today {
                 let x = h.hour as f64;
                 let down_mb = h.download_bytes as f64 / (1024.0 * 1024.0);
                 let up_mb = h.upload_bytes as f64 / (1024.0 * 1024.0);
+                max_mb = max_mb.max(down_mb).max(up_mb);
                 down_bars.push(
                     Bar::new(x - 0.18, down_mb)
                         .width(0.35)
-                        .fill(Color32::from_rgb(74, 222, 128)),
+                        .fill(DOWNLOAD_BAR_COLOR),
                 );
                 up_bars.push(
                     Bar::new(x + 0.18, up_mb)
                         .width(0.35)
-                        .fill(Color32::from_rgb(56, 189, 248)),
+                        .fill(UPLOAD_BAR_COLOR),
                 );
             }
+            let y_max = (max_mb * 1.12).max(1.0);
 
             Plot::new("today_hourly_plot")
                 .height(120.0)
@@ -345,12 +367,22 @@ pub fn render_dashboard(app: &mut UiApp, ui: &mut Ui) {
                 .allow_drag(false)
                 .allow_zoom(false)
                 .allow_scroll(false)
-                .include_x(-0.5)
-                .include_x(23.5)
+                .allow_boxed_zoom(false)
+                .allow_double_click_reset(false)
+                .set_margin_fraction(Vec2::ZERO)
                 .include_y(0.0)
                 .show(ui, |plot_ui| {
-                    plot_ui.bar_chart(BarChart::new(down_bars).name("Download (MB)"));
-                    plot_ui.bar_chart(BarChart::new(up_bars).name("Upload (MB)"));
+                    plot_ui.set_plot_bounds(PlotBounds::from_min_max([-0.6, 0.0], [23.6, y_max]));
+                    plot_ui.bar_chart(
+                        BarChart::new(down_bars)
+                            .name("Download (MB)")
+                            .color(DOWNLOAD_BAR_COLOR),
+                    );
+                    plot_ui.bar_chart(
+                        BarChart::new(up_bars)
+                            .name("Upload (MB)")
+                            .color(UPLOAD_BAR_COLOR),
+                    );
                 });
         });
 
@@ -904,6 +936,74 @@ pub fn render_network_info(app: &mut UiApp, ui: &mut Ui) {
 }
 
 pub fn render_history(app: &mut UiApp, ui: &mut Ui) {
+    let dark = ui.visuals().dark_mode;
+    let muted_col = if dark {
+        Color32::from_rgb(148, 163, 184)
+    } else {
+        Color32::from_rgb(100, 116, 139)
+    };
+    let primary_col = if dark {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(15, 23, 42)
+    };
+
+    // Live Usage Summary Strip (updates every second using live reconciled counters)
+    card_frame_for_ui(ui).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let dl_spd = format_speed(
+            app.download_bps,
+            app.config.appearance.speed_unit,
+            app.config.appearance.decimal_places,
+        );
+        let ul_spd = format_speed(
+            app.upload_bps,
+            app.config.appearance.speed_unit,
+            app.config.appearance.decimal_places,
+        );
+        let today_dl = format_bytes(app.usage_summary.today.download_bytes);
+        let today_ul = format_bytes(app.usage_summary.today.upload_bytes);
+        let today_total = format_bytes(app.usage_summary.today.total_bytes());
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                icons::draw_download_arrow(ui, 13.0, DOWNLOAD_BAR_COLOR);
+                ui.label(RichText::new("Live Download:").small().color(muted_col));
+                ui.label(RichText::new(dl_spd).strong().color(DOWNLOAD_BAR_COLOR));
+            });
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                icons::draw_upload_arrow(ui, 13.0, UPLOAD_BAR_COLOR);
+                ui.label(RichText::new("Live Upload:").small().color(muted_col));
+                ui.label(RichText::new(ul_spd).strong().color(UPLOAD_BAR_COLOR));
+            });
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new("Today Download:").small().color(muted_col));
+                ui.label(RichText::new(today_dl).strong().color(DOWNLOAD_BAR_COLOR));
+            });
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new("Today Upload:").small().color(muted_col));
+                ui.label(RichText::new(today_ul).strong().color(UPLOAD_BAR_COLOR));
+            });
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new("Today Total:").small().color(muted_col));
+                ui.label(RichText::new(today_total).strong().color(primary_col));
+            });
+        });
+    });
+
+    ui.add_space(8.0);
+
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(
             &mut app.history_chart_mode,
@@ -956,100 +1056,243 @@ pub fn render_history(app: &mut UiApp, ui: &mut Ui) {
 
     ui.add_space(8.0);
 
-    // Chart Card
-    card_frame().show(ui, |ui| {
+    // Resizable Chart Card
+    let chart_height = app
+        .config
+        .general
+        .history_chart_height
+        .clamp(HISTORY_CHART_MIN_HEIGHT, HISTORY_CHART_MAX_HEIGHT);
+    let today_local = Local::now().date_naive();
+
+    let chart_card = card_frame_for_ui(ui).show(ui, |ui| {
         let mut down_bars = Vec::new();
         let mut up_bars = Vec::new();
+        let mut x_labels: Vec<String> = Vec::new();
+        let mut max_mb: f64 = 0.0;
+        let x_bounds: (f64, f64);
+        let x_label_step: usize;
 
         match app.history_chart_mode {
             HistoryChartMode::TodayHourly => {
-                ui.label(RichText::new("Today's Hourly Consumption (MB)").strong());
+                ui.label(RichText::new("Today's Hourly Consumption (MB)").strong().color(primary_col));
                 for h in &app.hourly_today {
                     let x = h.hour as f64;
+                    let down_mb = (h.download_bytes as f64 / (1024.0 * 1024.0)).max(0.0);
+                    let up_mb = (h.upload_bytes as f64 / (1024.0 * 1024.0)).max(0.0);
+                    max_mb = max_mb.max(down_mb).max(up_mb);
+                    let lbl = format!("{:02}h", h.hour);
+                    x_labels.push(lbl.clone());
                     down_bars.push(
-                        Bar::new(x - 0.18, h.download_bytes as f64 / (1024.0 * 1024.0))
-                            .width(0.35)
-                            .fill(Color32::from_rgb(74, 222, 128)),
+                        Bar::new(x - 0.19, down_mb)
+                            .width(0.36)
+                            .name(&lbl)
+                            .fill(DOWNLOAD_BAR_COLOR),
                     );
                     up_bars.push(
-                        Bar::new(x + 0.18, h.upload_bytes as f64 / (1024.0 * 1024.0))
-                            .width(0.35)
-                            .fill(Color32::from_rgb(56, 189, 248)),
+                        Bar::new(x + 0.19, up_mb)
+                            .width(0.36)
+                            .name(&lbl)
+                            .fill(UPLOAD_BAR_COLOR),
                     );
                 }
+                x_bounds = (-0.6, 23.6);
+                x_label_step = 2;
             }
             HistoryChartMode::Last7Days => {
-                ui.label(RichText::new("Last 7 Days Consumption (MB)").strong());
+                ui.label(RichText::new("Last 7 Days Consumption (MB)").strong().color(primary_col));
                 for (i, d) in app.daily_7.iter().enumerate() {
                     let x = i as f64;
+                    let down_mb = (d.download_bytes as f64 / (1024.0 * 1024.0)).max(0.0);
+                    let up_mb = (d.upload_bytes as f64 / (1024.0 * 1024.0)).max(0.0);
+                    max_mb = max_mb.max(down_mb).max(up_mb);
+                    let short_lbl = short_axis_date(&d.date, today_local);
+                    x_labels.push(short_lbl);
                     down_bars.push(
-                        Bar::new(x - 0.18, d.download_bytes as f64 / (1024.0 * 1024.0))
-                            .width(0.35)
+                        Bar::new(x - 0.19, down_mb)
+                            .width(0.36)
                             .name(&d.date)
-                            .fill(Color32::from_rgb(74, 222, 128)),
+                            .fill(DOWNLOAD_BAR_COLOR),
                     );
                     up_bars.push(
-                        Bar::new(x + 0.18, d.upload_bytes as f64 / (1024.0 * 1024.0))
-                            .width(0.35)
+                        Bar::new(x + 0.19, up_mb)
+                            .width(0.36)
                             .name(&d.date)
-                            .fill(Color32::from_rgb(56, 189, 248)),
+                            .fill(UPLOAD_BAR_COLOR),
                     );
                 }
+                let count = app.daily_7.len().max(1) as f64;
+                x_bounds = (-0.6, (count - 1.0) + 0.6);
+                x_label_step = 1;
             }
             HistoryChartMode::Last30Days => {
-                ui.label(RichText::new("Last 30 Days Consumption (MB)").strong());
+                ui.label(RichText::new("Last 30 Days Consumption (MB)").strong().color(primary_col));
                 for (i, d) in app.daily_30.iter().enumerate() {
                     let x = i as f64;
+                    let down_mb = (d.download_bytes as f64 / (1024.0 * 1024.0)).max(0.0);
+                    let up_mb = (d.upload_bytes as f64 / (1024.0 * 1024.0)).max(0.0);
+                    max_mb = max_mb.max(down_mb).max(up_mb);
+                    let short_lbl = d.date.get(5..10).unwrap_or(&d.date).to_string();
+                    x_labels.push(short_lbl);
                     down_bars.push(
-                        Bar::new(x - 0.18, d.download_bytes as f64 / (1024.0 * 1024.0))
-                            .width(0.35)
+                        Bar::new(x - 0.19, down_mb)
+                            .width(0.36)
                             .name(&d.date)
-                            .fill(Color32::from_rgb(74, 222, 128)),
+                            .fill(DOWNLOAD_BAR_COLOR),
                     );
                     up_bars.push(
-                        Bar::new(x + 0.18, d.upload_bytes as f64 / (1024.0 * 1024.0))
-                            .width(0.35)
+                        Bar::new(x + 0.19, up_mb)
+                            .width(0.36)
                             .name(&d.date)
-                            .fill(Color32::from_rgb(56, 189, 248)),
+                            .fill(UPLOAD_BAR_COLOR),
                     );
                 }
+                let count = app.daily_30.len().max(1) as f64;
+                x_bounds = (-0.6, (count - 1.0) + 0.6);
+                x_label_step = 3;
             }
             HistoryChartMode::Monthly => {
-                ui.label(RichText::new("Monthly Consumption (MB)").strong());
+                ui.label(RichText::new("Monthly Consumption (MB)").strong().color(primary_col));
                 for (i, m) in app.monthly.iter().enumerate() {
                     let x = i as f64;
+                    let down_mb = (m.download_bytes as f64 / (1024.0 * 1024.0)).max(0.0);
+                    let up_mb = (m.upload_bytes as f64 / (1024.0 * 1024.0)).max(0.0);
+                    max_mb = max_mb.max(down_mb).max(up_mb);
+                    x_labels.push(m.month.clone());
                     down_bars.push(
-                        Bar::new(x - 0.18, m.download_bytes as f64 / (1024.0 * 1024.0))
-                            .width(0.35)
+                        Bar::new(x - 0.19, down_mb)
+                            .width(0.36)
                             .name(&m.month)
-                            .fill(Color32::from_rgb(74, 222, 128)),
+                            .fill(DOWNLOAD_BAR_COLOR),
                     );
                     up_bars.push(
-                        Bar::new(x + 0.18, m.upload_bytes as f64 / (1024.0 * 1024.0))
-                            .width(0.35)
+                        Bar::new(x + 0.19, up_mb)
+                            .width(0.36)
                             .name(&m.month)
-                            .fill(Color32::from_rgb(56, 189, 248)),
+                            .fill(UPLOAD_BAR_COLOR),
                     );
                 }
+                let count = app.monthly.len().max(1) as f64;
+                x_bounds = (-0.6, (count - 1.0) + 0.6);
+                x_label_step = 1;
             }
         }
 
-        Plot::new("history_usage_plot")
-            .height(175.0)
-            .legend(Legend::default())
-            .include_y(0.0)
-            .show(ui, |plot_ui| {
-                plot_ui.bar_chart(BarChart::new(down_bars).name("Download (MB)"));
-                plot_ui.bar_chart(BarChart::new(up_bars).name("Upload (MB)"));
-            });
+        let (y_max, y_step) = nice_y_scale(max_mb, chart_height);
+        let x_len = x_labels.len();
+        let x_labels_fmt = x_labels.clone();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            draw_vertical_y_label(ui, chart_height, "Data Usage (MB)");
+
+            Plot::new("history_usage_plot")
+                .height(chart_height)
+                .legend(Legend::default())
+                .allow_drag(false)
+                .allow_zoom(false)
+                .allow_scroll(false)
+                .allow_boxed_zoom(false)
+                .allow_double_click_reset(false)
+                .set_margin_fraction(Vec2::ZERO)
+                .include_y(0.0)
+                .custom_x_axes(vec![
+                    AxisHints::new_x().label_spacing(Rangef::new(4.0, 8.0)),
+                ])
+                .custom_y_axes(vec![
+                    AxisHints::new_y().label_spacing(Rangef::new(14.0, 20.0)),
+                ])
+                .x_grid_spacer(move |_input| {
+                    let mut marks = Vec::new();
+                    let step = x_label_step.max(1);
+                    for i in (0..x_len).step_by(step) {
+                        marks.push(GridMark {
+                            value: i as f64,
+                            step_size: step as f64,
+                        });
+                    }
+                    marks
+                })
+                .x_axis_formatter(move |mark, _range| {
+                    let rounded = mark.value.round();
+                    if (mark.value - rounded).abs() < 1e-4 && rounded >= 0.0 {
+                        let idx = rounded as usize;
+                        if let Some(lbl) = x_labels_fmt.get(idx) {
+                            return lbl.clone();
+                        }
+                    }
+                    String::new()
+                })
+                .y_grid_spacer(move |input| non_negative_y_grid_marks(input, y_step))
+                .show(ui, |plot_ui| {
+                    plot_ui.set_plot_bounds(PlotBounds::from_min_max(
+                        [x_bounds.0, 0.0],
+                        [x_bounds.1, y_max],
+                    ));
+                    plot_ui.bar_chart(
+                        BarChart::new(down_bars)
+                            .name("Download (MB)")
+                            .color(DOWNLOAD_BAR_COLOR),
+                    );
+                    plot_ui.bar_chart(
+                        BarChart::new(up_bars)
+                            .name("Upload (MB)")
+                            .color(UPLOAD_BAR_COLOR),
+                    );
+                });
+        });
     });
+
+    // Bottom-edge vertical resize handle for the chart card (subtle grip always visible)
+    let card_rect = chart_card.response.rect;
+    let handle_rect = Rect::from_min_max(
+        Pos2::new(card_rect.left() + 8.0, card_rect.bottom() - 5.0),
+        Pos2::new(card_rect.right() - 8.0, card_rect.bottom() + 5.0),
+    );
+    let resize_resp = ui
+        .interact(
+            handle_rect,
+            ui.id().with("history_chart_resize_handle"),
+            Sense::drag(),
+        )
+        .on_hover_cursor(CursorIcon::ResizeVertical);
+
+    let grip_color = if resize_resp.dragged() {
+        UPLOAD_BAR_COLOR
+    } else if resize_resp.hovered() {
+        Color32::from_rgb(120, 140, 170)
+    } else if dark {
+        Color32::from_rgb(72, 82, 102)
+    } else {
+        Color32::from_rgb(180, 190, 205)
+    };
+    let grip_rect = Rect::from_center_size(
+        Pos2::new(card_rect.center().x, card_rect.bottom() - 1.5),
+        Vec2::new(44.0, 3.0),
+    );
+    ui.painter()
+        .rect_filled(grip_rect, Rounding::same(1.5), grip_color);
+
+    if resize_resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        app.config.general.history_chart_height = (app.config.general.history_chart_height
+            + resize_resp.drag_delta().y)
+            .clamp(HISTORY_CHART_MIN_HEIGHT, HISTORY_CHART_MAX_HEIGHT);
+    }
+
+    if resize_resp.drag_stopped() {
+        let disk_cfg = AppConfig::load();
+        app.config.overlay.x = disk_cfg.overlay.x;
+        app.config.overlay.y = disk_cfg.overlay.y;
+        let _ = app.config.save();
+        notify_overlay_reload();
+    }
 
     ui.add_space(8.0);
 
     // Historical Daily Records Table
-    card_frame().show(ui, |ui| {
+    card_frame_for_ui(ui).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Historical Daily Records").strong());
+            ui.label(RichText::new("Historical Daily Records").strong().color(primary_col));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!(
@@ -1057,7 +1300,7 @@ pub fn render_history(app: &mut UiApp, ui: &mut Ui) {
                         format_bytes(app.usage_summary.all_time.total_bytes())
                     ))
                     .small()
-                    .color(Color32::LIGHT_GRAY),
+                    .color(muted_col),
                 );
             });
         });
@@ -1067,29 +1310,55 @@ pub fn render_history(app: &mut UiApp, ui: &mut Ui) {
             if app.all_records.is_empty() {
                 ui.label(
                     RichText::new("No recorded usage yet. Data accumulates automatically.")
-                        .color(Color32::GRAY),
+                        .color(muted_col),
                 );
             } else {
                 egui::Grid::new("history_records_grid")
-                    .num_columns(4)
+                    .num_columns(5)
                     .spacing([24.0, 4.0])
                     .striped(true)
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Date").strong());
-                        ui.label(RichText::new("Upload").strong());
-                        ui.label(RichText::new("Download").strong());
-                        ui.label(RichText::new("Total").strong());
+                        ui.label(RichText::new("Date").strong().color(primary_col));
+                        ui.label(RichText::new("Day").strong().color(primary_col));
+                        ui.label(RichText::new("Download").strong().color(DOWNLOAD_BAR_COLOR));
+                        ui.label(RichText::new("Upload").strong().color(UPLOAD_BAR_COLOR));
+                        ui.label(RichText::new("Total").strong().color(primary_col));
                         ui.end_row();
 
                         for r in &app.all_records {
-                            ui.label(&r.date);
-                            ui.label(format_bytes(r.upload_bytes));
-                            ui.label(format_bytes(r.download_bytes));
+                            let rel = format_relative_day(&r.date, today_local);
+                            let is_today = rel == "Today";
+
+                            if is_today {
+                                ui.label(RichText::new(&r.date).strong().color(primary_col));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    icons::draw_status_dot(ui, 8.0, DOWNLOAD_BAR_COLOR);
+                                    ui.label(
+                                        RichText::new("Today (Live)")
+                                            .strong()
+                                            .color(DOWNLOAD_BAR_COLOR),
+                                    );
+                                });
+                            } else {
+                                ui.label(RichText::new(&r.date).color(muted_col));
+                                ui.label(RichText::new(rel).color(muted_col));
+                            }
+
+                            ui.label(
+                                RichText::new(format_bytes(r.download_bytes))
+                                    .color(if is_today { DOWNLOAD_BAR_COLOR } else { primary_col }),
+                            );
+                            ui.label(
+                                RichText::new(format_bytes(r.upload_bytes))
+                                    .color(if is_today { UPLOAD_BAR_COLOR } else { primary_col }),
+                            );
                             ui.label(
                                 RichText::new(format_bytes(
                                     r.upload_bytes.saturating_add(r.download_bytes),
                                 ))
-                                .strong(),
+                                .strong()
+                                .color(primary_col),
                             );
                             ui.end_row();
                         }
@@ -1097,4 +1366,147 @@ pub fn render_history(app: &mut UiApp, ui: &mut Ui) {
             }
         });
     });
+}
+
+fn short_axis_date(date_str: &str, today: NaiveDate) -> String {
+    let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+        return date_str.to_string();
+    };
+    match today.signed_duration_since(date).num_days() {
+        0 => "Today".to_string(),
+        1 => "Yest".to_string(),
+        _ => date.format("%m-%d").to_string(),
+    }
+}
+
+/// Format a `YYYY-MM-DD` date string relative to `today` in local calendar days.
+pub fn format_relative_day(date_str: &str, today: NaiveDate) -> String {
+    let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+        return "—".to_string();
+    };
+    let diff = today.signed_duration_since(date).num_days();
+    match diff {
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        d if d > 1 => format!("{d} days ago"),
+        -1 => "Tomorrow".to_string(),
+        d => format!("In {} days", -d),
+    }
+}
+
+/// Pick a clean human-readable Y-axis tick interval adapted to chart height so
+/// taller charts display more ticks at finer intervals and shorter charts fewer.
+pub fn nice_y_step(y_max: f64, chart_height_px: f32) -> f64 {
+    let y_max = y_max.max(0.1);
+    let usable_h = (chart_height_px - 28.0).max(40.0) as f64;
+    const MIN_TICK_PX: f64 = 24.0;
+    let min_step = (MIN_TICK_PX * y_max / usable_h).max(1e-6);
+    let mag = 10.0_f64.powf(min_step.log10().floor());
+    for mult in [1.0, 2.0, 2.5, 5.0, 10.0] {
+        let candidate = mult * mag;
+        if candidate >= min_step - 1e-12 {
+            return candidate;
+        }
+    }
+    10.0 * mag
+}
+
+/// Compute a readable dynamic `(y_max, tick_step)` pair starting strictly above zero
+/// (e.g. `5800 MB` rounds cleanly to `6000 MB` with matching adaptive tick interval).
+pub fn nice_y_scale(max_mb: f64, chart_height_px: f32) -> (f64, f64) {
+    let target_max = (max_mb.max(0.0) * 1.05).max(1.0);
+    let step = nice_y_step(target_max, chart_height_px);
+    let y_max = if max_mb <= 0.0 {
+        1.0
+    } else {
+        ((max_mb / step).ceil() * step).max(step)
+    };
+    (y_max, step)
+}
+
+fn non_negative_y_grid_marks(input: GridInput, step: f64) -> Vec<GridMark> {
+    let step = step.max(1e-6);
+    let limit = input.bounds.1 + step * 0.01;
+    let mut marks = Vec::new();
+    let mut k = 0u64;
+    loop {
+        let value = (k as f64) * step;
+        if value > limit || k > 500 {
+            break;
+        }
+        marks.push(GridMark {
+            value,
+            step_size: step,
+        });
+        k += 1;
+    }
+    marks
+}
+
+fn draw_vertical_y_label(ui: &mut Ui, height: f32, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, height), Sense::hover());
+    let color = if ui.visuals().dark_mode {
+        Color32::from_rgb(180, 188, 200)
+    } else {
+        Color32::from_rgb(71, 85, 105)
+    };
+    let font_size = if height < 145.0 { 10.5 } else { 12.0 };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(font_size), color);
+    let y_center = rect.top() + (height - 16.0).max(20.0) * 0.5;
+    // Rotated -90 deg: galley width extends upward from pos.y, galley height extends rightward from pos.x
+    let pos = Pos2::new(
+        rect.center().x - galley.size().y * 0.5,
+        y_center + galley.size().x * 0.5,
+    );
+    ui.painter()
+        .add(egui::epaint::TextShape::new(pos, galley, color).with_angle(-std::f32::consts::FRAC_PI_2));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_relative_day() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        assert_eq!(format_relative_day("2027-01-01", today), "Today");
+        assert_eq!(format_relative_day("2026-12-31", today), "Yesterday");
+        assert_eq!(format_relative_day("2026-12-30", today), "2 days ago");
+        // Missing day gap: 2026-12-27 is 5 days before 2027-01-01 even if it is row 3
+        assert_eq!(format_relative_day("2026-12-27", today), "5 days ago");
+        assert_eq!(format_relative_day("2027-01-02", today), "Tomorrow");
+        assert_eq!(format_relative_day("2027-01-04", today), "In 3 days");
+        assert_eq!(format_relative_day("invalid", today), "—");
+    }
+
+    #[test]
+    fn test_nice_y_step_adapts_to_height_and_non_negative() {
+        let (y_max_200, step_med) = nice_y_scale(5800.0, 200.0);
+        let (y_max_450, step_tall) = nice_y_scale(5800.0, 450.0);
+        let step_short = nice_y_step(6000.0, 120.0);
+        let step_max = nice_y_step(6000.0, 650.0);
+
+        assert_eq!(y_max_200, 6000.0);
+        assert!(y_max_450 >= 5800.0 && y_max_450 % step_tall == 0.0);
+        assert!(step_short >= step_med);
+        assert!(step_med >= step_tall);
+        assert!(step_tall >= step_max);
+        assert!(step_short > step_max);
+
+        let (y_zero, _) = nice_y_scale(0.0, 200.0);
+        assert_eq!(y_zero, 1.0);
+
+        let marks = non_negative_y_grid_marks(
+            GridInput {
+                bounds: (-500.0, y_max_450),
+                base_step_size: 100.0,
+            },
+            step_tall,
+        );
+        assert!(!marks.is_empty());
+        assert_eq!(marks[0].value, 0.0);
+        assert!(marks.iter().all(|m| m.value >= 0.0));
+    }
 }

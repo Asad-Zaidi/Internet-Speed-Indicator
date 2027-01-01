@@ -1,3 +1,4 @@
+pub mod about;
 pub mod about_system;
 pub mod dashboard;
 pub mod icons;
@@ -13,7 +14,7 @@ use crate::network::{AdapterInfo, NetworkMonitor};
 use crate::storage::{DailyRecord, HourlyRecord, MonthlyRecord, UsageDatabase, UsageSummary};
 use crate::system::{find_windows_font_file, list_system_fonts, UI_WINDOW_TITLE};
 use crate::system_info::{fetch_system_info, SystemHardwareInfo};
-use chrono::Local;
+use chrono::{Local, Timelike};
 use eframe::egui;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc};
@@ -28,6 +29,7 @@ pub enum ActiveTab {
     History,
     AboutSystem,
     Settings,
+    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,7 @@ pub struct UiApp {
     pub db: Option<UsageDatabase>,
     pub system_fonts: Vec<String>,
     pub app_logo_tex: Option<egui::TextureHandle>,
+    pub windows_version: String,
 
     // Live telemetry
     pub upload_bps: f64,
@@ -62,7 +65,20 @@ pub struct UiApp {
     pub speed_history_down: VecDeque<f64>,
     pub last_sample: Instant,
 
-    // Cached DB views (refreshed every few seconds)
+    // Raw SQLite snapshots (reconciled periodically without double-counting)
+    pub db_usage_summary: UsageSummary,
+    pub db_hourly_today: Vec<HourlyRecord>,
+    pub db_daily_7: Vec<DailyRecord>,
+    pub db_daily_30: Vec<DailyRecord>,
+    pub db_monthly: Vec<MonthlyRecord>,
+    pub db_all_records: Vec<DailyRecord>,
+    pub live_date: String,
+    pub live_adapter_filter: Option<String>,
+    pub unsaved_today_up: u64,
+    pub unsaved_today_down: u64,
+    pub unsaved_hourly: [(u64, u64); 24],
+
+    // Live combined views (SQLite baseline + unsaved deltas, updated every second)
     pub usage_summary: UsageSummary,
     pub hourly_today: Vec<HourlyRecord>,
     pub daily_7: Vec<DailyRecord>,
@@ -107,6 +123,13 @@ impl UiApp {
             ctx.load_texture("app_logo_icon", img, egui::TextureOptions::LINEAR)
         });
 
+        let initial_date = Local::now().format("%Y-%m-%d").to_string();
+        let initial_adapter_filter = config
+            .network
+            .selected_adapter
+            .clone()
+            .filter(|s| !s.is_empty());
+
         let mut app = Self {
             active_tab: initial_tab,
             prev_active_tab: initial_tab,
@@ -115,6 +138,7 @@ impl UiApp {
             db,
             system_fonts: list_system_fonts(),
             app_logo_tex,
+            windows_version: crate::system::get_windows_version_string(),
             upload_bps: snap.upload_bps,
             download_bps: snap.download_bps,
             adapter_speeds: snap.adapter_speeds,
@@ -131,6 +155,17 @@ impl UiApp {
             speed_history_up: VecDeque::from(vec![0.0; 60]),
             speed_history_down: VecDeque::from(vec![0.0; 60]),
             last_sample: Instant::now(),
+            db_usage_summary: UsageSummary::default(),
+            db_hourly_today: Vec::new(),
+            db_daily_7: Vec::new(),
+            db_daily_30: Vec::new(),
+            db_monthly: Vec::new(),
+            db_all_records: Vec::new(),
+            live_date: initial_date,
+            live_adapter_filter: initial_adapter_filter,
+            unsaved_today_up: 0,
+            unsaved_today_down: 0,
+            unsaved_hourly: [(0, 0); 24],
             usage_summary: UsageSummary::default(),
             hourly_today: Vec::new(),
             daily_7: Vec::new(),
@@ -164,17 +199,101 @@ impl UiApp {
     }
 
     pub fn refresh_db(&mut self) {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let sel = self
+            .config
+            .network
+            .selected_adapter
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         if let Some(db) = &self.db {
-            let sel = self.config.network.selected_adapter.as_deref();
-            let today = Local::now().format("%Y-%m-%d").to_string();
-            self.usage_summary = db.query_summary(sel);
-            self.hourly_today = db.query_hourly(&today, sel);
-            self.daily_7 = db.query_daily_history(7, sel);
-            self.daily_30 = db.query_daily_history(30, sel);
-            self.monthly = db.query_monthly_history(sel);
-            self.all_records = db.query_all_daily_records(sel);
+            let sel_ref = sel.as_deref();
+            let same_bucket = today == self.live_date && sel == self.live_adapter_filter;
+
+            let prev_today = self.db_usage_summary.today;
+            let prev_hourly = self.db_hourly_today.clone();
+
+            let new_summary = db.query_summary(sel_ref);
+            let new_hourly = db.query_hourly(&today, sel_ref);
+            let new_daily_7 = db.query_daily_history(7, sel_ref);
+            let new_daily_30 = db.query_daily_history(30, sel_ref);
+            let new_monthly = db.query_monthly_history(sel_ref);
+            let new_all_records = db.query_all_daily_records(sel_ref);
+
+            if same_bucket {
+                self.unsaved_today_up = reconcile_flushed_bytes(
+                    prev_today.upload_bytes,
+                    new_summary.today.upload_bytes,
+                    self.unsaved_today_up,
+                );
+                self.unsaved_today_down = reconcile_flushed_bytes(
+                    prev_today.download_bytes,
+                    new_summary.today.download_bytes,
+                    self.unsaved_today_down,
+                );
+                for h in 0..24 {
+                    if let (Some(prev_h), Some(new_h)) = (prev_hourly.get(h), new_hourly.get(h)) {
+                        self.unsaved_hourly[h].0 = reconcile_flushed_bytes(
+                            prev_h.upload_bytes,
+                            new_h.upload_bytes,
+                            self.unsaved_hourly[h].0,
+                        );
+                        self.unsaved_hourly[h].1 = reconcile_flushed_bytes(
+                            prev_h.download_bytes,
+                            new_h.download_bytes,
+                            self.unsaved_hourly[h].1,
+                        );
+                    }
+                }
+            } else {
+                // Midnight rollover or selected adapter changed: reset unsaved live deltas.
+                self.unsaved_today_up = 0;
+                self.unsaved_today_down = 0;
+                self.unsaved_hourly = [(0, 0); 24];
+                self.live_date = today;
+                self.live_adapter_filter = sel;
+            }
+
+            self.db_usage_summary = new_summary;
+            self.db_hourly_today = new_hourly;
+            self.db_daily_7 = new_daily_7;
+            self.db_daily_30 = new_daily_30;
+            self.db_monthly = new_monthly;
+            self.db_all_records = new_all_records;
+        } else if today != self.live_date || sel != self.live_adapter_filter {
+            self.unsaved_today_up = 0;
+            self.unsaved_today_down = 0;
+            self.unsaved_hourly = [(0, 0); 24];
+            self.live_date = today;
+            self.live_adapter_filter = sel;
         }
+
         self.last_db_refresh = Instant::now();
+        self.rebuild_live_usage();
+    }
+
+    pub fn rebuild_live_usage(&mut self) {
+        self.usage_summary = self.db_usage_summary.clone();
+        self.hourly_today = self.db_hourly_today.clone();
+        self.daily_7 = self.db_daily_7.clone();
+        self.daily_30 = self.db_daily_30.clone();
+        self.monthly = self.db_monthly.clone();
+        self.all_records = self.db_all_records.clone();
+
+        apply_live_deltas(
+            &self.live_date,
+            self.unsaved_today_up,
+            self.unsaved_today_down,
+            &self.unsaved_hourly,
+            &mut self.usage_summary,
+            &mut self.hourly_today,
+            &mut self.daily_7,
+            &mut self.daily_30,
+            &mut self.monthly,
+            &mut self.all_records,
+        );
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -219,9 +338,25 @@ impl UiApp {
 
 impl eframe::App for UiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Sample network speed periodically for live graphs
-        let interval = Duration::from_millis(self.config.network.update_interval_ms.clamp(250, 5000));
+        // Sample network speed & live byte counters at least once every second
+        let interval =
+            Duration::from_millis(self.config.network.update_interval_ms.clamp(250, 1000));
         if self.last_sample.elapsed() >= interval {
+            let now_local = Local::now();
+            let today_str = now_local.format("%Y-%m-%d").to_string();
+            let sel = self
+                .config
+                .network
+                .selected_adapter
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            // Handle midnight rollover or adapter selection changes immediately
+            if today_str != self.live_date || sel != self.live_adapter_filter {
+                self.refresh_db();
+            }
+
             let snap = self
                 .monitor
                 .sample(self.config.network.selected_adapter.as_deref());
@@ -244,6 +379,28 @@ impl eframe::App for UiApp {
             self.active_adapter_name = snap.active_adapter_name;
             self.adapters = snap.adapters;
 
+            // Accumulate unsaved per-adapter byte deltas matching the active SQLite filter
+            let mut step_up = 0u64;
+            let mut step_down = 0u64;
+            for d in &snap.adapter_deltas {
+                let matches = match sel.as_deref() {
+                    Some(aid) => d.adapter_id == aid,
+                    None => true,
+                };
+                if matches {
+                    step_up = step_up.saturating_add(d.upload_bytes);
+                    step_down = step_down.saturating_add(d.download_bytes);
+                }
+            }
+            if step_up > 0 || step_down > 0 {
+                self.unsaved_today_up = self.unsaved_today_up.saturating_add(step_up);
+                self.unsaved_today_down = self.unsaved_today_down.saturating_add(step_down);
+                let hr = (now_local.hour() as usize).min(23);
+                self.unsaved_hourly[hr].0 = self.unsaved_hourly[hr].0.saturating_add(step_up);
+                self.unsaved_hourly[hr].1 = self.unsaved_hourly[hr].1.saturating_add(step_down);
+                self.rebuild_live_usage();
+            }
+
             if self.speed_history_up.len() >= 60 {
                 self.speed_history_up.pop_front();
             }
@@ -255,8 +412,8 @@ impl eframe::App for UiApp {
             self.last_sample = Instant::now();
         }
 
-        // Refresh SQLite totals every 5 seconds
-        if self.last_db_refresh.elapsed() >= Duration::from_secs(5) {
+        // Refresh SQLite every 2 seconds to reconcile daemon flushes without double-counting
+        if self.last_db_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh_db();
         }
 
@@ -562,6 +719,21 @@ impl eframe::App for UiApp {
                     );
                     ui.selectable_value(&mut self.active_tab, ActiveTab::Settings, "Settings");
                 });
+
+                let about_selected = self.active_tab == ActiveTab::About;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    icons::draw_info_icon(
+                        ui,
+                        15.0,
+                        if about_selected {
+                            egui::Color32::from_rgb(56, 189, 248)
+                        } else {
+                            egui::Color32::LIGHT_GRAY
+                        },
+                    );
+                    ui.selectable_value(&mut self.active_tab, ActiveTab::About, "About");
+                });
             });
             ui.add_space(4.0);
         });
@@ -635,6 +807,7 @@ impl eframe::App for UiApp {
                                     ActiveTab::AboutSystem => {
                                         about_system::render_about_system(self, ui)
                                     }
+                                    ActiveTab::About => about::render_about(self, ui),
                                     ActiveTab::Settings => unreachable!(),
                                 });
                         });
@@ -724,6 +897,7 @@ pub fn run_ui_window(tab: &str, mode: UiRendererMode) -> Result<(), String> {
         "speedtest" => ActiveTab::SpeedTest,
         "network" => ActiveTab::Network,
         "system" => ActiveTab::AboutSystem,
+        "about" => ActiveTab::About,
         _ => ActiveTab::Dashboard,
     };
 
@@ -787,4 +961,191 @@ pub fn run_ui_window(tab: &str, mode: UiRendererMode) -> Result<(), String> {
         }),
     )
     .map_err(|e| format!("Failed to launch Internet Speed Indicator UI ({mode:?}): {e}"))
+}
+
+/// Reconcile in-memory unsaved bytes against newly flushed SQLite totals so nothing is
+/// double-counted when the background daemon commits to disk.
+pub fn reconcile_flushed_bytes(prev_db: u64, new_db: u64, unsaved: u64) -> u64 {
+    let flushed = new_db.saturating_sub(prev_db);
+    unsaved.saturating_sub(flushed)
+}
+
+/// Overlay unsaved live byte deltas onto SQLite snapshot views for today's summaries,
+/// hourly bars, daily/monthly charts, and Historical Daily Records.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_live_deltas(
+    live_date: &str,
+    unsaved_up: u64,
+    unsaved_down: u64,
+    unsaved_hourly: &[(u64, u64); 24],
+    summary: &mut UsageSummary,
+    hourly: &mut [HourlyRecord],
+    daily_7: &mut [DailyRecord],
+    daily_30: &mut [DailyRecord],
+    monthly: &mut Vec<MonthlyRecord>,
+    all_records: &mut Vec<DailyRecord>,
+) {
+    // Summaries: today is included in week, month, year, and all-time
+    for totals in [
+        &mut summary.today,
+        &mut summary.week,
+        &mut summary.month,
+        &mut summary.year,
+        &mut summary.all_time,
+    ] {
+        totals.upload_bytes = totals.upload_bytes.saturating_add(unsaved_up);
+        totals.download_bytes = totals.download_bytes.saturating_add(unsaved_down);
+    }
+
+    // Hourly bars
+    for (h, &(u, d)) in unsaved_hourly.iter().enumerate() {
+        if let Some(slot) = hourly.get_mut(h) {
+            slot.upload_bytes = slot.upload_bytes.saturating_add(u);
+            slot.download_bytes = slot.download_bytes.saturating_add(d);
+        }
+    }
+
+    // Daily bar charts (7-day & 30-day)
+    for r in daily_7.iter_mut() {
+        if r.date == live_date {
+            r.upload_bytes = r.upload_bytes.saturating_add(unsaved_up);
+            r.download_bytes = r.download_bytes.saturating_add(unsaved_down);
+        }
+    }
+    for r in daily_30.iter_mut() {
+        if r.date == live_date {
+            r.upload_bytes = r.upload_bytes.saturating_add(unsaved_up);
+            r.download_bytes = r.download_bytes.saturating_add(unsaved_down);
+        }
+    }
+
+    // Monthly bar chart
+    if let Some(month_key) = live_date.get(0..7) {
+        if let Some(m) = monthly.iter_mut().find(|m| m.month == month_key) {
+            m.upload_bytes = m.upload_bytes.saturating_add(unsaved_up);
+            m.download_bytes = m.download_bytes.saturating_add(unsaved_down);
+        } else {
+            monthly.push(MonthlyRecord {
+                month: month_key.to_string(),
+                upload_bytes: unsaved_up,
+                download_bytes: unsaved_down,
+            });
+        }
+    }
+
+    // Historical Daily Records (newest first): ensure today's row always exists
+    if let Some(first) = all_records.first_mut() {
+        if first.date == live_date {
+            first.upload_bytes = first.upload_bytes.saturating_add(unsaved_up);
+            first.download_bytes = first.download_bytes.saturating_add(unsaved_down);
+            return;
+        }
+    }
+    all_records.insert(
+        0,
+        DailyRecord {
+            date: live_date.to_string(),
+            upload_bytes: unsaved_up,
+            download_bytes: unsaved_down,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reconcile_flushed_bytes_no_double_count() {
+        // Partial flush: DB gained 30 of 50 unsaved -> 20 remain unsaved
+        assert_eq!(reconcile_flushed_bytes(100, 130, 50), 20);
+        // Exact flush: DB gained all 50 -> 0 remain
+        assert_eq!(reconcile_flushed_bytes(100, 150, 50), 0);
+        // Daemon flushed extra bytes buffered earlier -> clamp to 0
+        assert_eq!(reconcile_flushed_bytes(100, 170, 50), 0);
+        // No flush yet -> unsaved untouched
+        assert_eq!(reconcile_flushed_bytes(100, 100, 50), 50);
+    }
+
+    #[test]
+    fn test_apply_live_deltas_updates_existing_and_creates_new_day() {
+        let mut summary = UsageSummary {
+            today: crate::storage::database::UsageTotals {
+                upload_bytes: 100,
+                download_bytes: 200,
+            },
+            week: crate::storage::database::UsageTotals {
+                upload_bytes: 100,
+                download_bytes: 200,
+            },
+            month: crate::storage::database::UsageTotals {
+                upload_bytes: 100,
+                download_bytes: 200,
+            },
+            year: crate::storage::database::UsageTotals {
+                upload_bytes: 100,
+                download_bytes: 200,
+            },
+            all_time: crate::storage::database::UsageTotals {
+                upload_bytes: 1000,
+                download_bytes: 2000,
+            },
+        };
+        let mut hourly: Vec<HourlyRecord> = (0..24)
+            .map(|h| HourlyRecord {
+                hour: h,
+                upload_bytes: 0,
+                download_bytes: 0,
+            })
+            .collect();
+        let mut daily_7 = vec![DailyRecord {
+            date: "2027-01-01".to_string(),
+            upload_bytes: 100,
+            download_bytes: 200,
+        }];
+        let mut daily_30 = daily_7.clone();
+        let mut monthly = vec![MonthlyRecord {
+            month: "2027-01".to_string(),
+            upload_bytes: 100,
+            download_bytes: 200,
+        }];
+        let mut all_records = vec![DailyRecord {
+            date: "2026-12-31".to_string(),
+            upload_bytes: 900,
+            download_bytes: 1800,
+        }];
+
+        let mut unsaved_hourly = [(0u64, 0u64); 24];
+        unsaved_hourly[14] = (25, 75);
+
+        apply_live_deltas(
+            "2027-01-01",
+            25,
+            75,
+            &unsaved_hourly,
+            &mut summary,
+            &mut hourly,
+            &mut daily_7,
+            &mut daily_30,
+            &mut monthly,
+            &mut all_records,
+        );
+
+        assert_eq!(summary.today.upload_bytes, 125);
+        assert_eq!(summary.today.download_bytes, 275);
+        assert_eq!(summary.all_time.upload_bytes, 1025);
+        assert_eq!(summary.all_time.download_bytes, 2075);
+        assert_eq!(hourly[14].upload_bytes, 25);
+        assert_eq!(hourly[14].download_bytes, 75);
+        assert_eq!(daily_7[0].upload_bytes, 125);
+        assert_eq!(daily_7[0].download_bytes, 275);
+        assert_eq!(monthly[0].upload_bytes, 125);
+        assert_eq!(monthly[0].download_bytes, 275);
+        // Midnight rollover inserted new row for 2027-01-01 at index 0
+        assert_eq!(all_records.len(), 2);
+        assert_eq!(all_records[0].date, "2027-01-01");
+        assert_eq!(all_records[0].upload_bytes, 25);
+        assert_eq!(all_records[0].download_bytes, 75);
+        assert_eq!(all_records[1].date, "2026-12-31");
+    }
 }
